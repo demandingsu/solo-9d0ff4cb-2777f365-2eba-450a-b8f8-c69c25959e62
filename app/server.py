@@ -17,6 +17,11 @@ Canonical endpoints (see README.md for the full contract):
 * ``POST /api/write/pause``          - pause disk writing
 * ``POST /api/write/resume``         - resume disk writing + immediate drain
 * ``POST /api/write``                - set gate via {"paused": true/false}
+* ``POST /api/waive``                - write off a consecutive missing gap as
+                                       no-temperature 缺测 + adjacent staging
+* ``POST /api/snapshots``            - freeze the current official ledger
+* ``GET  /api/snapshots``            - list frozen snapshots
+* ``GET  /api/snapshots/<id>``       - frozen ledger view, range queries
 
 Many path aliases are accepted (``/readings``, ``/records``, ``/pending``,
 ``/api/pause`` ...) so the service is tolerant of different client contracts.
@@ -41,6 +46,11 @@ from .recorder import (
     PAUSED_KEYS,
     ENABLED_KEYS,
     CAP_KEYS,
+    WAIVE_START_KEYS,
+    WAIVE_END_KEYS,
+    WAIVE_RANGE_KEYS,
+    NOTE_KEYS,
+    SNAPSHOT_ID_KEYS,
 )
 
 HOST_DEFAULT = "0.0.0.0"
@@ -136,10 +146,35 @@ GATE_STATE_PATHS = {
     "/api/writing/state", "/writing/state",
 }
 
+WAIVE_PATHS = {
+    "/api/waive", "/waive",
+    "/api/waives", "/waives",
+    "/api/write-off", "/write-off",
+    "/api/writeoff", "/writeoff",
+    "/api/missing/waive", "/missing/waive",
+    "/api/缺测", "/api/核销", "/api/缺口核销",
+}
+MISSING_LIST_PATHS = {
+    "/api/missing", "/missing",
+    "/api/missing-ranges", "/missing-ranges",
+    "/api/missing_items", "/missing-items",
+    "/api/waive-ranges", "/waive-ranges",
+    "/api/waives/list", "/waives/list",
+    "/api/缺测项", "/api/缺号",
+}
+SNAPSHOTS_PATHS = {
+    "/api/snapshots", "/snapshots",
+    "/api/snapshot", "/snapshot",
+    "/api/versions", "/versions",
+    "/api/final-accounts", "/final-accounts",
+    "/api/定版", "/api/快照",
+}
+
 RECORD_DETAIL_RE = re.compile(r"^/(?:api/)?(?:readings|records|ledger)/(\d+)$")
 STAGED_DETAIL_RE = re.compile(
     r"^/(?:api/)?(?:staging|staged|pending|holding|unaccounted)/(\d+)$"
 )
+SNAPSHOT_DETAIL_RE = re.compile(r"^/(?:api/)?snapshots?/([^/]+)$")
 
 
 def _parse_int_query(value: Optional[str], name: str) -> Optional[int]:
@@ -149,6 +184,63 @@ def _parse_int_query(value: Optional[str], name: str) -> Optional[int]:
         return int(value)
     except ValueError:
         raise ApiError("INVALID_QUERY", f"查询参数 {name} 必须是整数", 400)
+
+
+def _parse_range_query(q: Any) -> Dict[str, Any]:
+    """Parse the common from/to + pagination + kind query parameters."""
+    def qval(*names: str) -> Optional[str]:
+        for name in names:
+            vals = q.get(name)
+            if vals:
+                return vals[0]
+        return None
+
+    frm = _parse_int_query(
+        qval("from", "start", "after", "from_seq", "start_seq", "fromNumber", "起"),
+        "from",
+    )
+    to = _parse_int_query(
+        qval("to", "end", "until", "before", "to_seq", "end_seq", "toNumber", "止"),
+        "to",
+    )
+    limit_raw = qval("limit", "page_size", "pageSize")
+    limit = _parse_int_query(limit_raw, "limit") if limit_raw else None
+    if limit is not None and limit < 0:
+        raise ApiError("INVALID_QUERY", "limit 不能为负数", 400)
+    order = (qval("order", "sort") or "asc").strip().lower()
+    if order not in ("asc", "desc"):
+        raise ApiError("INVALID_QUERY", "order 只能是 asc 或 desc", 400)
+    kind = (qval("type", "kind", "category", "mode") or "").strip().lower()
+    status = (qval("status", "state") or "").strip().lower()
+    missing_limit_raw = qval("missing_limit", "missing-limit", "missingItemsLimit")
+    missing_limit = (
+        _parse_int_query(missing_limit_raw, "missing_limit")
+        if missing_limit_raw else None
+    )
+    return {
+        "from": frm,
+        "to": to,
+        "limit": limit,
+        "order": order,
+        "kind": kind,
+        "status": status,
+        "missing_limit": missing_limit,
+    }
+
+
+def _kind_from_query(parsed: Dict[str, Any]) -> str:
+    kind = parsed["kind"]
+    if kind:
+        return kind
+    status = parsed["status"]
+    if status in (
+        "missing", "waived", "waive", "writeoff", "write-off", "write_off",
+        "缺测", "缺号", "核销", "无温度", "未实测",
+    ):
+        return "missing"
+    if status in ("measured", "actual", "实测", "正常"):
+        return "measured"
+    return "all"
 
 
 def normalize_path(path: str) -> str:
@@ -329,20 +421,29 @@ class RecorderHandler(BaseHTTPRequestHandler):
                 if staged_wanted:
                     self._send_json(200, rec.list_staging())
                     return
-                frm = _parse_int_query(
-                    q("from") or q("start") or q("after") or q("from_seq"), "from"
-                )
-                to = _parse_int_query(
-                    q("to") or q("until") or q("before") or q("to_seq"), "to"
-                )
-                limit_raw = q("limit")
-                limit = _parse_int_query(limit_raw, "limit") if limit_raw else None
-                order = (q("order") or "asc").lower()
-                if order not in ("asc", "desc"):
-                    raise ApiError("INVALID_QUERY", "order 只能是 asc 或 desc", 400)
+                pq = _parse_range_query(query)
+                kind = _kind_from_query(pq)
                 self._send_json(
-                    200, rec.list_committed(frm, to, limit, order)
+                    200,
+                    rec.query_ledger(
+                        pq["from"], pq["to"], pq["limit"],
+                        pq["order"], kind, pq["missing_limit"],
+                    ),
                 )
+                return
+
+            if path in MISSING_LIST_PATHS:
+                pq = _parse_range_query(query)
+                self._send_json(
+                    200,
+                    rec.list_missing(
+                        pq["from"], pq["to"], pq["missing_limit"], pq["order"]
+                    ),
+                )
+                return
+
+            if path in SNAPSHOTS_PATHS:
+                self._send_json(200, rec.list_snapshots())
                 return
 
             m = RECORD_DETAIL_RE.match(path)
@@ -357,6 +458,27 @@ class RecorderHandler(BaseHTTPRequestHandler):
                         extra={"seq": seq, "next_seq": rec.next_seq},
                     )
                 self._send_json(200, {"ok": True, "reading": record, "record": record})
+                return
+
+            m = SNAPSHOT_DETAIL_RE.match(path)
+            if m:
+                sid = m.group(1)
+                pq = _parse_range_query(query)
+                kind = _kind_from_query(pq)
+                body = rec.query_snapshot(
+                    sid, pq["from"], pq["to"], pq["limit"],
+                    pq["order"], kind, pq["missing_limit"],
+                )
+                if body is None:
+                    raise ApiError(
+                        "SNAPSHOT_NOT_FOUND",
+                        f"快照 {sid!r} 不存在",
+                        404,
+                        extra={"snapshot_id": sid, "available": [
+                            s["id"] for s in rec.list_snapshots()["snapshots"]
+                        ]},
+                    )
+                self._send_json(200, body)
                 return
 
             m = STAGED_DETAIL_RE.match(path)
@@ -474,6 +596,18 @@ class RecorderHandler(BaseHTTPRequestHandler):
                     })
                 return
 
+            if path in WAIVE_PATHS:
+                start, end, note = self._extract_waive_range(body)
+                result = rec.waive(start, end, note=note)
+                self._send_json(200, result)
+                return
+
+            if path in SNAPSHOTS_PATHS:
+                client_id, note = self._extract_snapshot_request(body)
+                result = rec.create_snapshot(note=note, client_id=client_id)
+                self._send_json(200, result)
+                return
+
             # Some clients POST control commands to the ingest endpoint with
             # a {"action": "pause"/"resume"} body.
             if isinstance(body, dict) and str(body.get("action", "")).lower() in (
@@ -548,6 +682,86 @@ class RecorderHandler(BaseHTTPRequestHandler):
                 return body[key]
         return None
 
+    @staticmethod
+    def _pick_keys(body: Dict[str, Any], keys: Tuple[str, ...]) -> Tuple[bool, Any]:
+        for key in keys:
+            if key in body and body[key] is not None:
+                return True, body[key]
+        return False, None
+
+    @classmethod
+    def _extract_waive_range(cls, body: Any) -> Tuple[Any, Any, Optional[str]]:
+        """Extract (start, end, note) from a /api/waive request body.
+
+        Accepts canonical ``{"start":51,"end":500050}`` plus the full set of
+        from/to and Chinese 起止编号 aliases, and nested range objects.
+        """
+        if not isinstance(body, dict):
+            raise ApiError(
+                "BAD_REQUEST",
+                "/api/waive 请求体必须是 JSON 对象，包含起止编号，例如 "
+                '{"start": 51, "end": 500050}',
+                400,
+            )
+
+        start_present, start = cls._pick_keys(body, WAIVE_START_KEYS)
+        end_present, end = cls._pick_keys(body, WAIVE_END_KEYS)
+
+        if not start_present or not end_present:
+            # Nested forms: {"range": [s, e]} / {"interval": {"start":..,"end":..}}
+            for key in WAIVE_RANGE_KEYS:
+                container = body.get(key)
+                if isinstance(container, (list, tuple)) and len(container) >= 2:
+                    if not start_present:
+                        start = container[0]
+                        start_present = True
+                    if not end_present:
+                        end = container[1]
+                        end_present = True
+                    break
+                if isinstance(container, dict):
+                    if not start_present:
+                        ok, val = cls._pick_keys(container, WAIVE_START_KEYS)
+                        if ok:
+                            start, start_present = val, True
+                    if not end_present:
+                        ok, val = cls._pick_keys(container, WAIVE_END_KEYS)
+                        if ok:
+                            end, end_present = val, True
+                    if start_present and end_present:
+                        break
+
+        if not start_present or not end_present:
+            raise ApiError(
+                "MISSING_RANGE",
+                "缺少起止编号：请提供 {\"start\": 首个未入账号, \"end\": 结束编号}"
+                "（亦接受 from/to、start_seq/end_seq、起始编号/结束编号 或 range:[s,e]）",
+                400,
+                extra={"next_seq": None},
+            )
+
+        _, note_raw = cls._pick_keys(body, NOTE_KEYS)
+        note = str(note_raw) if note_raw is not None else None
+        return start, end, note
+
+    @classmethod
+    def _extract_snapshot_request(cls, body: Any) -> Tuple[Optional[Any], Optional[str]]:
+        if body is None or body == {}:
+            return None, None
+        if not isinstance(body, dict):
+            raise ApiError("BAD_REQUEST", "快照请求体必须是 JSON 对象（可为空 {}）", 400)
+        client_id: Optional[Any] = None
+        for key in SNAPSHOT_ID_KEYS:
+            value = body.get(key)
+            if isinstance(value, (str, int)) and not isinstance(value, bool):
+                text = str(value).strip()
+                if text and text != "snapshot":
+                    client_id = value
+                    break
+        _, note_raw = cls._pick_keys(body, NOTE_KEYS)
+        note = str(note_raw) if note_raw is not None else None
+        return client_id, note
+
     # ---------------------------------------------------------------- index
 
     def _index_body(self) -> Dict[str, Any]:
@@ -555,19 +769,29 @@ class RecorderHandler(BaseHTTPRequestHandler):
         return {
             "ok": True,
             "service": SERVICE_NAME,
-            "description": "淬火槽温度记录 API：单仪器、编号从 1 连续入账、乱序暂收补齐、可暂停/恢复写盘、崩溃后按原盘恢复",
+            "description": "淬火槽温度记录 API：单仪器、编号从 1 连续入账、乱序暂收补齐、可暂停/恢复写盘、缺号核销(/api/waive)、正式账快照定版(/api/snapshots)、崩溃后按原盘恢复",
             "port_hint": "默认监听 8080（另监听 8000 作为兼容端口）",
             "endpoints": {
                 "health": ["GET /healthz"],
                 "status": ["GET /api/status", "GET /api/next-seq"],
                 "ingest": ["POST /api/readings", "POST /readings"],
-                "official_records": ["GET /api/readings", "GET /api/readings/<seq>"],
+                "official_records": ["GET /api/readings?from=&to=", "GET /api/readings/<seq>"],
+                "range_breakdown": [
+                    "GET /api/readings?from=1&to=500050  (measured_count/missing_count/missing_ranges)"
+                ],
+                "missing_items": ["GET /api/missing?from=&to="],
                 "latest_temperature": ["GET /api/latest", "GET /api/readings/latest"],
                 "staging_list": ["GET /api/staging"],
                 "staging_max": ["GET /api/staging/max"],
                 "pause_writing": ["POST /api/write/pause", "POST /api/pause"],
                 "resume_writing": ["POST /api/write/resume", "POST /api/resume"],
                 "gate_state": ["POST /api/write", "PUT /api/write"],
+                "waive_gap": ["POST /api/waive  {\"start\":N,\"end\":M}"],
+                "snapshots": [
+                    "POST /api/snapshots",
+                    "GET /api/snapshots",
+                    "GET /api/snapshots/<id>?from=&to=",
+                ],
                 "config": ["GET/PUT /api/config"],
             },
             "canonical_reading": {
@@ -579,6 +803,10 @@ class RecorderHandler(BaseHTTPRequestHandler):
             "current": {
                 "writing_enabled": st["writing_enabled"],
                 "committed_count": st["committed_count"],
+                "measured_count": st["measured_count"],
+                "missing_count": st["missing_count"],
+                "missing_ranges": st["missing_ranges"],
+                "snapshot_count": st["snapshot_count"],
                 "next_seq": st["next_seq"],
                 "staging_count": st["staging_count"],
                 "staging_max": st["staging_max"],
@@ -657,7 +885,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(
             f"[quench-recorder] listening on http://{host}:{port} "
             f"(data_dir={recorder.data_dir}, staging_max={recorder.staging_max}, "
-            f"committed={len(recorder._committed)}, next_seq={recorder.next_seq})",
+            f"coverage={recorder._coverage_end}, measured={len(recorder._measured)}, "
+            f"missing={recorder._missing_count_locked()}, next_seq={recorder.next_seq})",
             flush=True,
         )
 
