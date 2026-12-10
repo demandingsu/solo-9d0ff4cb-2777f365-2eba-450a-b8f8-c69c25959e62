@@ -1,0 +1,6 @@
+# This service uses ONLY the Python 3.11 standard library.
+# No third-party packages are required to run the API, the sample, or the
+# end-to-end checks.  The Docker image therefore performs no pip install.
+#
+# Python >= 3.10 is required (uses `str | os.PathLike[str]` annotations with
+# `from __future__ import annotations`, so 3.10+ is fine; developed on 3.11).

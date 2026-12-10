@@ -1,0 +1,17 @@
+# Runtime data (the durable ledger is created here by the service).
+/data/
+/data-local/
+data/
+data-local/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Logs / OS
+*.log
+.DS_Store

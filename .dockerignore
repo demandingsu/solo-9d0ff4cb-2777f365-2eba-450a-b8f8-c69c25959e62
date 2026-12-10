@@ -1,0 +1,14 @@
+.git
+.gitignore
+data
+data-local
+data/
+data-local/
+tests
+samples
+*.log
+__pycache__
+**/__pycache__
+*.pyc
+.venv
+venv

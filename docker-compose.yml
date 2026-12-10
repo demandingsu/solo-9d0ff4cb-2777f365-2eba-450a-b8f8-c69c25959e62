@@ -1,0 +1,49 @@
+# Quench-tank temperature recording service.
+#
+# Quick start:
+#   docker compose up --build
+# then:
+#   curl http://127.0.0.1:8080/healthz
+#   python3 samples/pause_resume_demo.py --url http://127.0.0.1:8080
+#
+# The ledger lives in ./data on the host (bind mount).  `docker compose restart`
+# or `docker compose down && docker compose up` reuses the same disk, so
+# committed readings survive process/container kills.
+services:
+  quench-recorder:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: quench-temperature-recorder:1.0
+    container_name: quench-temperature-recorder
+    restart: unless-stopped
+    ports:
+      # Primary API port (documented contract).
+      - "${HOST_PORT:-8080}:8080"
+      # Compatibility listener for clients/verifiers that default to 8000.
+      - "${HOST_EXTRA_PORT:-8000}:8000"
+    environment:
+      HOST: "0.0.0.0"
+      LISTEN_PORTS: "8080,8000"
+      PORT: "8080"
+      DATA_DIR: "/data"
+      # Max number of unaccounted staged readings before new sequences are
+      # rejected with STAGING_FULL. 0 means unlimited.
+      STAGING_MAX: "${STAGING_MAX:-64}"
+      INSTRUMENT_ID: "${INSTRUMENT_ID:-quench-tank-1}"
+    volumes:
+      # Original disk: JSONL ledger is persisted under ./data/records.jsonl.
+      - ./data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).read()"
+      interval: 5s
+      timeout: 3s
+      start_period: 6s
+      retries: 12
+    # Give the process a chance to be SIGKILL-tested like a real disk outage;
+    # the service fsyncs every committed run before acknowledging writes.
+    stop_grace_period: 10s
